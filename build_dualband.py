@@ -13,7 +13,7 @@ Geometry (mm, origin at centre of the feed edge, +y along the feed, substrate z 
 
 usage:
   python build_dualband.py explore '[{"A1":5},{"A1":7}]'   # solve listed variations (overrides on the base set)
-  python build_dualband.py final   '{"A1":6.2, ...}'        # solve one set and export every result + plots
+  python export_results.py                                 # solve the chosen design and export gain data
 """
 import csv
 import json
@@ -28,6 +28,7 @@ C = 299_792_458.0
 ER, TAND, H = 4.4, 0.02, 1.6
 F_LO, F_HI = 3.44e9, 5.58e9                    # band centres
 BANDS = [(3.34, 3.54), (4.90, 6.26)]
+MAX_DELTA, MAX_PASSES, MIN_CONVERGED, PHI_STEP = 0.02, 15, 2, 5   # mesh and far-field settings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "results")
@@ -114,15 +115,15 @@ def build(project_name):
     setup = hfss.create_setup("Setup1")
     setup.props["SolveType"] = "MultiFrequency"
     setup.props["MultipleAdaptiveFreqsSetup"] = {"AdaptAt": [
-        {"Frequency": "3.44GHz", "MaxDelta": "0.02"},
-        {"Frequency": "5.58GHz", "MaxDelta": "0.02"}]}
-    setup.props["MaximumPasses"] = 15
-    setup.props["MinimumConvergedPasses"] = 2
+        {"Frequency": "3.44GHz", "MaxDelta": str(MAX_DELTA)},
+        {"Frequency": "5.58GHz", "MaxDelta": str(MAX_DELTA)}]}
+    setup.props["MaximumPasses"] = MAX_PASSES
+    setup.props["MinimumConvergedPasses"] = MIN_CONVERGED
     setup.update()
     hfss.create_linear_count_sweep("Setup1", "GHz", 2.0, 8.0, 601, name="Sweep",
                                    save_fields=False, sweep_type="Interpolating")
     hfss.insert_infinite_sphere(definition="Theta-Phi", theta_start=-180, theta_stop=180, theta_step=2,
-                                phi_start=0, phi_stop=180, phi_step=5, name="FF")
+                                phi_start=0, phi_stop=180, phi_step=PHI_STEP, name="FF")
     hfss.save_project()
     return hfss, proj
 
@@ -190,6 +191,8 @@ def solve(hfss, params):
 # ------------------------------------------------------------------ main
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "explore"
+    if mode != "explore":
+        raise SystemExit("Only 'explore' is supported here; use export_results.py for gain data.")
     arg = json.loads(sys.argv[2]) if len(sys.argv) > 2 else ([{}] if mode == "explore" else {})
     log(f"=== {mode}  eeff={EEFF:.2f}  L1={L1:.2f} mm  L2={L2:.2f} mm  Wf(50ohm)={WF:.3f} mm")
 
@@ -207,71 +210,6 @@ def main():
         hfss.save_project()
         hfss.release_desktop(close_projects=True, close_desktop=True)
         return
-
-    # ---------------- final: full export
-    p = dict(BASE, **arg)
-    hfss.create_linear_step_sweep("Setup1", "GHz", 3.0, 6.5, 0.1, name="GainSweep",
-                                  save_fields=True, sweep_type="Discrete")
-    f, s, r = solve(hfss, p)
-    _, vswr = export_trace(hfss, "VSWR(P1)")
-    with open(os.path.join(OUT, "S11_VSWR.csv"), "w", newline="") as fo:
-        w = csv.writer(fo); w.writerow(["Freq_GHz", "S11_dB", "VSWR"])
-        w.writerows(zip(f, s, vswr))
-    # peak realized gain (max over the whole sphere) vs frequency
-    gf, gpk = export_trace(hfss, "max(dB(RealizedGainTotal))", ctx="Setup1 : GainSweep",
-                           report_category="Far Fields", context="FF",
-                           variations={"Freq": ["All"], "Theta": ["All"], "Phi": ["All"]})
-    with open(os.path.join(OUT, "PeakGain_vs_freq.csv"), "w", newline="") as fo:
-        w = csv.writer(fo); w.writerow(["Freq_GHz", "PeakRealizedGain_dBi"]); w.writerows(zip(gf, gpk))
-
-    # pattern cuts at the two adaptive (band-centre) frequencies
-    cuts = {}
-    for fc in ("3.44GHz", "5.58GHz"):
-        for plane, phi in (("XZ_phi0", "0deg"), ("YZ_phi90", "90deg")):
-            th, g = export_trace(hfss, "dB(GainTotal)", ctx="Setup1 : LastAdaptive", xkey="Theta",
-                                 report_category="Far Fields", context="FF",
-                                 variations={"Freq": [fc], "Theta": ["All"], "Phi": [phi]})
-            cuts[f"{fc}_{plane}"] = (th, g)
-    with open(os.path.join(OUT, "pattern_cuts.json"), "w") as fo:
-        json.dump(cuts, fo)
-    peak = {fc: round(max(max(cuts[f"{fc}_XZ_phi0"][1]), max(cuts[f"{fc}_YZ_phi90"][1])), 2)
-            for fc in ("3.44GHz", "5.58GHz")}
-
-    # keep native reports + 3-D gain plots in the project
-    hfss.post.create_report("dB(S(P1,P1))", "Setup1 : Sweep", primary_sweep_variable="Freq", plot_name="S11")
-    hfss.post.create_report("VSWR(P1)", "Setup1 : Sweep", primary_sweep_variable="Freq", plot_name="VSWR")
-    for fc in ("3.44GHz", "5.58GHz"):
-        for plane, phi in (("XZ", "0deg"), ("YZ", "90deg")):
-            hfss.post.create_report("dB(GainTotal)", "Setup1 : LastAdaptive", report_category="Far Fields",
-                                    context="FF", primary_sweep_variable="Theta",
-                                    variations={"Freq": [fc], "Theta": ["All"], "Phi": [phi]},
-                                    plot_type="Radiation Pattern", plot_name=f"Gain_{plane}_{fc}")
-        try:
-            hfss.post.create_report("dB(GainTotal)", "Setup1 : LastAdaptive", report_category="Far Fields",
-                                    context="FF", primary_sweep_variable="Phi", secondary_sweep_variable="Theta",
-                                    variations={"Freq": [fc], "Theta": ["All"], "Phi": ["All"]},
-                                    plot_type="3D Polar Plot", plot_name=f"Gain3D_{fc}")
-            hfss.post.export_report_to_jpg(OUT, f"Gain3D_{fc}")
-        except Exception as e:
-            log(f"   (3-D plot {fc} skipped: {e})")
-    for rpt in ("S11", "VSWR"):
-        try:
-            hfss.post.export_report_to_jpg(OUT, rpt)
-        except Exception as e:
-            log(f"   (jpg {rpt} failed: {e})")
-
-    summary = dict(substrate=f"FR-4 er={ER} tand={TAND} h={H} mm", design_mm=p,
-                   start_point=dict(eeff=EEFF, L1_quarter_guide=round(L1, 2), L2_quarter_guide=round(L2, 2),
-                                    Wf_50ohm=round(WF, 3)),
-                   paths_mm=r["paths_mm"], bands_10dB=r["bands"], dips=r["dips"],
-                   vswr_min=round(min(vswr), 3), peak_gain_dBi_at_centres=peak,
-                   peak_realized_gain_vs_freq=dict(zip([round(x, 2) for x in gf], [round(x, 2) for x in gpk])))
-    with open(os.path.join(OUT, "summary.json"), "w") as fo:
-        json.dump(summary, fo, indent=2)
-    log(json.dumps(summary, indent=2))
-    hfss.save_project()
-    log(f"Project saved: {proj}")
-    hfss.release_desktop(close_projects=True, close_desktop=True)
 
 
 if __name__ == "__main__":
