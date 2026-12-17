@@ -1,0 +1,7 @@
+*.aedt
+*.aedt.*
+*.aedtresults/
+*.pyaedt/
+*.log
+run_log.txt
+__pycache__/
